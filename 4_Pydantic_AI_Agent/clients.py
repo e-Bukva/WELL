@@ -114,3 +114,21 @@ async def get_mem0_client_async():
     # Create and return the Memory client
     config = get_mem0_config()    
     return await AsyncMemory.from_config(config)
+
+def get_supabase_client():
+    """Get Supabase client separately."""
+    supabase_url = os.getenv("SUPABASE_URL")
+    supabase_key = os.getenv("SUPABASE_SERVICE_KEY")
+    
+    if not supabase_url:
+        raise ValueError("SUPABASE_URL environment variable is not set. Please check your .env file.")
+    if not supabase_key:
+        raise ValueError("SUPABASE_SERVICE_KEY environment variable is not set. Please check your .env file.")
+    
+    return Client(supabase_url, supabase_key)
+
+def get_embedding_client():
+    """Get embedding client separately."""
+    base_url = os.getenv('EMBEDDING_BASE_URL', 'https://api.openai.com/v1')
+    api_key = os.getenv('EMBEDDING_API_KEY', 'no-api-key-provided')
+    return AsyncOpenAI(base_url=base_url, api_key=api_key)

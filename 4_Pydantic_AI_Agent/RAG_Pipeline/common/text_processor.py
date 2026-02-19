@@ -2,6 +2,7 @@ import os
 import io
 import csv
 import tempfile
+import re
 from typing import List, Dict, Any
 import pypdf
 from openai import OpenAI
@@ -20,14 +21,87 @@ load_dotenv(dotenv_path, override=True)
 api_key = os.getenv("EMBEDDING_API_KEY", "") or "ollama"
 openai_client = OpenAI(api_key=api_key, base_url=os.getenv("EMBEDDING_BASE_URL"))
 
+def _split_into_sentences(text: str) -> List[str]:
+    """
+    Split text into sentences using regex pattern.
+    Handles common sentence endings: . ! ? followed by space or end of text.
+    Учитывает русский и английский языки, а также сокращения.
+    
+    Args:
+        text: Text to split into sentences
+        
+    Returns:
+        List of sentences
+    """
+    # Паттерн для разбиения на предложения:
+    # Ищем . ! ? которые НЕ являются частью сокращений или чисел
+    # Сокращения обычно заканчиваются на маленькую букву перед точкой (например, "т.е.", "др.", "Mr.")
+    # Числа с точками (например, "1.5", "2024.") тоже не должны разбиваться
+    
+    # Более простой подход: ищем . ! ? за которыми идет пробел и заглавная буква (русская или английская)
+    # или конец строки/текста
+    sentence_pattern = r'(?<=[.!?])\s+(?=[А-ЯЁA-Z])|(?<=[.!?])(?=\n)|(?<=[.!?])(?=\Z)'
+    sentences = re.split(sentence_pattern, text)
+    # Filter out empty strings and strip whitespace
+    sentences = [s.strip() for s in sentences if s.strip()]
+    return sentences
+
+
+def _get_overlap_text(prev_chunk: str, overlap_size: int) -> str:
+    """
+    Получить текст для overlap из предыдущего chunk.
+    Берет последние предложения, которые в сумме дают примерно overlap_size символов,
+    но всегда начинается с начала предложения.
+    
+    Args:
+        prev_chunk: Предыдущий chunk
+        overlap_size: Желаемый размер overlap в символах
+        
+    Returns:
+        Текст для overlap (начинается с начала предложения)
+    """
+    if not prev_chunk or overlap_size <= 0:
+        return ""
+    
+    # Разбиваем предыдущий chunk на предложения
+    sentences = _split_into_sentences(prev_chunk)
+    if not sentences:
+        return ""
+    
+    # Берем последние предложения, пока не наберем примерно overlap_size символов
+    overlap_sentences = []
+    total_length = 0
+    
+    # Идем с конца и собираем предложения
+    for sentence in reversed(sentences):
+        sentence_length = len(sentence)
+        if total_length + sentence_length <= overlap_size or not overlap_sentences:
+            # Добавляем предложение, если оно помещается или это первое предложение
+            overlap_sentences.insert(0, sentence)
+            total_length += sentence_length
+        else:
+            # Если добавление следующего предложения превысит overlap_size, останавливаемся
+            break
+    
+    return " ".join(overlap_sentences)
+
+
 def chunk_text(text: str, chunk_size: int = 400, overlap: int = 0) -> List[str]:
     """
-    Split text into chunks of specified size with optional overlap.
+    Split text into chunks respecting paragraph and sentence boundaries.
+    
+    НОВАЯ ЛОГИКА:
+    1. Split текст по параграфам (двойной перенос строки "\n\n")
+    2. Chunk size: 1500-2000 символов (используется chunk_size как максимальный размер)
+    3. Если параграф больше максимального размера - split по предложениям
+    4. Overlap: 200 символов между chunks (используется overlap параметр)
+    5. НИКОГДА не обрезает в середине предложения
     
     Args:
         text: The text to chunk
-        chunk_size: Size of each chunk in characters
-        overlap: Number of overlapping characters between chunks
+        chunk_size: Maximum size of each chunk in characters (default: 400 for backward compatibility,
+                   но рекомендуется использовать 2000)
+        overlap: Number of overlapping characters between chunks (default: 0, рекомендуется 200)
         
     Returns:
         List of text chunks
@@ -37,13 +111,103 @@ def chunk_text(text: str, chunk_size: int = 400, overlap: int = 0) -> List[str]:
     
     # Clean the text
     text = text.replace('\r', '')
+    text = text.strip()
     
-    # Split text into chunks
+    # Если текст меньше chunk_size, возвращаем его целиком
+    if len(text) <= chunk_size:
+        return [text] if text else []
+    
+    # Используем новые параметры по умолчанию, если используются старые значения
+    max_chunk_size = chunk_size if chunk_size >= 1500 else 2000
+    overlap_size = overlap if overlap > 0 else 200
+    
+    # 1. Split по параграфам (двойной перенос строки)
+    paragraphs = re.split(r'\n\n+', text)
+    paragraphs = [p.strip() for p in paragraphs if p.strip()]
+    
     chunks = []
-    for i in range(0, len(text), chunk_size - overlap):
-        chunk = text[i:i + chunk_size]
-        if chunk:  # Only add non-empty chunks
-            chunks.append(chunk)
+    current_chunk = ""
+    
+    for paragraph in paragraphs:
+        # Если параграф пустой, пропускаем
+        if not paragraph:
+            continue
+        
+        # Если параграф больше максимального размера - разбиваем по предложениям
+        if len(paragraph) > max_chunk_size:
+            sentences = _split_into_sentences(paragraph)
+            
+            for sentence in sentences:
+                sentence = sentence.strip()
+                if not sentence:
+                    continue
+                
+                # Если одно предложение больше максимального размера, добавляем как есть
+                # (это крайний случай, но лучше не обрезать предложение)
+                if len(sentence) > max_chunk_size:
+                    # Сохраняем текущий chunk если он есть
+                    if current_chunk:
+                        chunks.append(current_chunk.strip())
+                        current_chunk = ""
+                    chunks.append(sentence)
+                    continue
+                
+                # Проверяем, поместится ли предложение в текущий chunk
+                separator = " " if current_chunk else ""
+                potential_chunk = current_chunk + separator + sentence
+                
+                if len(potential_chunk) <= max_chunk_size:
+                    # Добавляем предложение к текущему chunk
+                    current_chunk = potential_chunk
+                else:
+                    # Текущий chunk заполнен, сохраняем его
+                    if current_chunk:
+                        chunks.append(current_chunk.strip())
+                    
+                    # Начинаем новый chunk с overlap
+                    if overlap_size > 0 and chunks:
+                        overlap_text = _get_overlap_text(chunks[-1], overlap_size)
+                        if overlap_text:
+                            current_chunk = overlap_text + " " + sentence
+                        else:
+                            current_chunk = sentence
+                    else:
+                        current_chunk = sentence
+        
+        else:
+            # Параграф помещается в chunk
+            separator = "\n\n" if current_chunk else ""
+            potential_chunk = current_chunk + separator + paragraph
+            
+            if len(potential_chunk) <= max_chunk_size:
+                # Добавляем параграф к текущему chunk
+                current_chunk = potential_chunk
+            else:
+                # Текущий chunk заполнен, сохраняем его
+                if current_chunk:
+                    chunks.append(current_chunk.strip())
+                
+                # Начинаем новый chunk с overlap
+                if overlap_size > 0 and chunks:
+                    overlap_text = _get_overlap_text(chunks[-1], overlap_size)
+                    if overlap_text:
+                        # Если overlap содержит параграфы, используем их
+                        if "\n\n" in overlap_text:
+                            current_chunk = overlap_text + "\n\n" + paragraph
+                        else:
+                            # Иначе добавляем как обычный текст
+                            current_chunk = overlap_text + "\n\n" + paragraph
+                    else:
+                        current_chunk = paragraph
+                else:
+                    current_chunk = paragraph
+    
+    # Добавляем последний chunk если он есть
+    if current_chunk:
+        chunks.append(current_chunk.strip())
+    
+    # Фильтруем пустые chunks
+    chunks = [chunk for chunk in chunks if chunk]
     
     return chunks
 
@@ -106,28 +270,71 @@ def extract_text_from_file(file_content: bytes, mime_type: str, file_name: str, 
         # For unsupported file types, just try to extract the text
         return file_content.decode('utf-8', errors='replace')
 
+# Model context limit 8192 tokens; API uses ~3.5 chars/token for English -> safe limits
+_EMBEDDING_MAX_CHARS_PER_REQUEST = 24_000   # ~6800 tokens per request
+_EMBEDDING_MAX_CHARS_PER_CHUNK = 24_000
+
+
 def create_embeddings(texts: List[str]) -> List[List[float]]:
     """
-    Create embeddings for a list of text chunks using OpenAI.
+    Create embeddings for a list of text chunks using OpenAI, with batching.
+    Batches are limited by total character count per request (model context limit 8192 tokens).
     
     Args:
         texts: List of text chunks to embed
         
     Returns:
-        List of embedding vectors
+        List of embedding vectors (same order/length as input)
     """
     if not texts:
         return []
     
-    response = openai_client.embeddings.create(
-        model=os.getenv("EMBEDDING_MODEL_CHOICE"),
-        input=texts
-    )
+    try:
+        max_chunks_per_batch = int(os.getenv("EMBEDDING_BATCH_SIZE", "10"))
+    except ValueError:
+        max_chunks_per_batch = 10
+    max_chunks_per_batch = max(1, min(max_chunks_per_batch, 100))
     
-    # Extract the embedding vectors from the response
-    embeddings = [item.embedding for item in response.data]
+    model = os.getenv("EMBEDDING_MODEL_CHOICE")
+    all_embeddings: List[List[float]] = []
+    i = 0
     
-    return embeddings
+    while i < len(texts):
+        # Build batch: add chunks until we hit max count or max total chars (stay under 8192 tokens)
+        batch = []
+        batch_chars = 0
+        while i < len(texts) and len(batch) < max_chunks_per_batch:
+            chunk = texts[i]
+            # Truncate any single chunk that exceeds model limit
+            if len(chunk) > _EMBEDDING_MAX_CHARS_PER_CHUNK:
+                chunk = chunk[:_EMBEDDING_MAX_CHARS_PER_CHUNK]
+            if batch_chars + len(chunk) > _EMBEDDING_MAX_CHARS_PER_REQUEST:
+                if not batch:
+                    batch.append(chunk)
+                    batch_chars += len(chunk)
+                    i += 1
+                break
+            batch.append(chunk)
+            batch_chars += len(chunk)
+            i += 1
+        
+        try:
+            response = openai_client.embeddings.create(
+                model=model,
+                input=batch
+            )
+            embeddings = [item.embedding for item in response.data]
+            if len(embeddings) != len(batch):
+                raise RuntimeError("Embeddings count mismatch vs input batch")
+            all_embeddings.extend(embeddings)
+        except Exception as e:
+            if max_chunks_per_batch > 1:
+                max_chunks_per_batch = max(1, max_chunks_per_batch // 2)
+                i -= len(batch)
+                continue
+            raise
+    
+    return all_embeddings
 
 def is_tabular_file(mime_type: str, config: Dict[str, Any] = None) -> bool:
     """

@@ -134,27 +134,52 @@ async def retrieve_relevant_documents_tool(supabase: Client, embedding_client: A
             'match_documents',
             {
                 'query_embedding': query_embedding,
-                'match_count': 4
+                'match_count': 25
             }
         ).execute()
-        
+
+        # Debug: check how many results were returned
+        print(f"DEBUG: Requested 25 chunks, received {len(result.data) if result.data else 0} chunks from Supabase")
+
+        # Confidence checks based on similarity scores
         if not result.data:
-            return "No relevant documents found."
-            
+            return "INSUFFICIENT SOURCES - No relevant documents found in knowledge base."
+
+        best_similarity = result.data[0].get('similarity', 0)
+        print(f"DEBUG: Best similarity score: {best_similarity}")
+
+        if best_similarity < 0.5:
+            return f"INSUFFICIENT SOURCES - Best match similarity is only {best_similarity:.2f}. Expert input required."
+        elif best_similarity < 0.7:
+            confidence_note = "⚠️ LOW CONFIDENCE - Limited relevant information found.\n\n"
+        else:
+            confidence_note = ""
+
         # Format the results
         formatted_chunks = []
         for doc in result.data:
+            similarity = doc.get('similarity', 0)
+            try:
+                similarity_str = f"{float(similarity):.3f}"
+            except (TypeError, ValueError):
+                similarity_str = str(similarity)
+
             chunk_text = f"""
 # Document ID: {doc['metadata'].get('file_id', 'unknown')}      
 # Document Tilte: {doc['metadata'].get('file_title', 'unknown')}
 # Document URL: {doc['metadata'].get('file_url', 'unknown')}
+# Similarity: {similarity_str}
 
 {doc['content']}
 """
             formatted_chunks.append(chunk_text)
-            
-        # Join all chunks with a separator
-        return "\n\n---\n\n".join(formatted_chunks)
+
+        # Debugging: character count of returned text
+        char_count = len(confidence_note + "\n\n---\n\n".join(formatted_chunks))
+        print(f"Retrieved {len(formatted_chunks)} chunks, {char_count} characters total")
+
+        # Join all chunks with a separator, prefixed by confidence note if any
+        return confidence_note + "\n\n---\n\n".join(formatted_chunks)
         
     except Exception as e:
         print(f"Error retrieving documents: {e}")

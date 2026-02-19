@@ -1,0 +1,46 @@
+# Ежедневная памятка по запуску и завершению работы с AI Agent
+
+## 1. Активация виртуального окружения (основной агент)
+cd 4_Pydantic_AI_Agent
+venv\Scripts\activate
+
+## 2. Запуск Streamlit-интерфейса
+streamlit run streamlit_ui.py
+
+## 3. Остановка Streamlit
+# Просто закрой окно терминала с запущенным Streamlit
+# или нажми Ctrl+C в этом терминале
+deactivate
+
+---
+
+## 4. Запуск RAG Inspector (инспекция чанков)
+# В той же папке 4_Pydantic_AI_Agent, с активированным venv:
+
+# Вариант А — через Streamlit (удобный интерфейс):
+streamlit run rag_inspector_streamlit.py
+
+# Вариант Б — из командной строки (вопрос в кавычках):
+python rag_inspector.py "Ваш вопрос здесь"
+
+# Остановка Streamlit-инспектора: Ctrl+C в терминале
+
+---
+
+## 5. Активация виртуального окружения для RAG Pipeline
+cd RAG_Pipeline
+venv_rag\Scripts\activate
+
+## 6. Запуск локального пайплайна RAG (если нужно)
+python Local_Files/main.py
+
+## 7. Остановка RAG Pipeline
+# Просто закрой окно терминала с пайплайном
+# или нажми Ctrl+C в этом терминале
+deactivate
+---
+
+## 8. Деактивация виртуального окружения (по желанию)
+deactivate
+
+# Удачной работы! 
